@@ -35,6 +35,7 @@ wss.on('connection', (ws, req) => {
     ws,
     room: null,
     slot: -1,
+    cid: '',
     name: '',
     skin: 0,
     alive: true,
@@ -54,14 +55,16 @@ wss.on('connection', (ws, req) => {
     }
     if (!msg || typeof msg.t !== 'string') return;
 
-    // 建房 / 进房：{ t: 'hello', roomCode: '1234', create?: true, name, skin }
+    // 建房 / 进房：{ t: 'hello', roomCode: '1234', create?: true, cid, name, skin }
+    // cid = 客户端本地持久 id：同一台设备重连时按它回到原座位，直接恢复对局
     if (msg.t === 'hello') {
       if (client.room) return;      // 已经在房间里，忽略重复 hello
       client.name = String(msg.name || '').slice(0, 16);
       client.skin = Number(msg.skin) || 0;
+      client.cid = String(msg.cid || '').slice(0, 48);
       let r;
       try {
-        r = hub.join(client, msg);
+        r = hub.join(client, { ...msg, cid: client.cid });
       } catch (e) {
         console.error('[rope-duo] join 异常', e);
         r = { ok: false, error: 'server_error' };
@@ -74,7 +77,14 @@ wss.on('connection', (ws, req) => {
         t: 'welcome',
         slot: r.slot,
         roomCode: r.code,
-        peers: client.room.peers.filter(Boolean).length
+        peers: client.room.peers.filter(Boolean).length,
+        host: r.host,
+        hostSlot: r.hostSlot,
+        resumed: r.resumed,
+        level: r.level,
+        started: r.started,
+        others: r.others,
+        profiles: r.profiles
       }));
       return;
     }
