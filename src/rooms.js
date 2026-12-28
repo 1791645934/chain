@@ -69,6 +69,19 @@ class RoomHub {
     if (room.peers.every((p) => !p)) this.rooms.delete(room.code);
   }
 
+  // 开局广播：只发消息，绝不动房间状态（不清座位、不断线）
+  start(client) {
+    const room = client.room;
+    if (!room) return { ok: false, error: 'not_in_room' };
+    const n = room.peers.filter(Boolean).length;
+    if (n < 2) return { ok: false, error: 'need_peer' };
+    for (const peer of room.peers) {
+      if (!peer || peer.ws.readyState !== 1) continue;
+      send(peer, { t: 'start', by: client.slot });
+    }
+    return { ok: true };
+  }
+
   // 把一条消息转发给房间里的其他人（不回显给自己）
   relay(client, msg) {
     const room = client.room;
