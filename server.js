@@ -59,7 +59,13 @@ wss.on('connection', (ws, req) => {
       if (client.room) return;      // 已经在房间里，忽略重复 hello
       client.name = String(msg.name || '').slice(0, 16);
       client.skin = Number(msg.skin) || 0;
-      const r = hub.join(client, msg);
+      let r;
+      try {
+        r = hub.join(client, msg);
+      } catch (e) {
+        console.error('[rope-duo] join 异常', e);
+        r = { ok: false, error: 'server_error' };
+      }
       if (!r.ok) {
         ws.send(JSON.stringify({ t: 'error', error: r.error }));
         return;
@@ -85,7 +91,25 @@ wss.on('connection', (ws, req) => {
     }
 
     if (!client.room) return;       // 没进房间之前只允许 hello / ping
-    hub.relay(client, msg);
+
+    // 开局：向房间内两个人广播，只广播、不改房间状态
+    if (msg.t === 'start') {
+      try {
+        const r = hub.start(client);
+        if (!r.ok) ws.send(JSON.stringify({ t: 'error', error: r.error }));
+      } catch (e) {
+        console.error('[rope-duo] start 处理异常', e);
+        try { ws.send(JSON.stringify({ t: 'error', error: 'server_error' })); } catch (_) { /* 忽略 */ }
+      }
+      return;
+    }
+
+    try {
+      hub.relay(client, msg);
+    } catch (e) {
+      // 单条消息转发失败绝不能连累房间状态
+      console.error('[rope-duo] relay 异常', e);
+    }
   });
 
   ws.on('close', () => hub.leave(client));
@@ -110,6 +134,12 @@ beat.unref();
 server.listen(PORT, HOST, () => {
   console.log(`[rope-duo] ws://${HOST}:${PORT}${WS_PATH}  (health: http://${HOST}:${PORT}/health)`);
 });
+
+// Railway 前面的反向代理对空闲连接更敏感：HTTP 层保活放宽，
+// WebSocket 靠上面的 30s ping 维持；两者一起保证长连接不被中间层掐掉。
+server.keepAliveTimeout = 120000;
+server.headersTimeout = 125000;
+server.requestTimeout = 0;
 
 function shutdown(signal) {
   console.log(`[rope-duo] ${signal} 收到，正在关闭…`);
