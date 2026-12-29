@@ -5,6 +5,13 @@
 // 健康检查：GET /health
 // 动态语音 Token：GET /agora-token?channel=game&uid=1000（读 AGORA_APP_ID / AGORA_APP_CERT）
 // 游戏连接：ws://host/ws
+//
+// 转发规则（与 rope-duo/src/net.js 对齐）：
+//  · 高频状态包（state / input）：只按房间转发给其他人、不回显、白名单裁剪成最小字段、
+//    服务端限速、收到立刻原样发出（不攒包、不加延迟）；Nagle 已关闭、压缩已禁用。
+//  · 低频消息（chat / emoji / start / level / 事件）：发送者本机已立即显示，
+//    服务端按房间转发给其他玩家，绝不回显。
+//  · 同一玩家（cid）重连：旧连接立刻让出席位并被关闭，服务端保持单实例运行。
 const http = require('http');
 const { WebSocketServer } = require('ws');
 const { RoomHub } = require('./src/rooms');
@@ -41,11 +48,18 @@ function agoraTokenStatus() {
   };
 }
 
+const BUILD = '20261229-3';
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '0.0.0.0';
 const WS_PATH = process.env.WS_PATH || '/ws';
-const HEARTBEAT_MS = 30000;     // 心跳间隔：超过两个周期没回应就断开
+// 心跳间隔：每轮发一次 WS 协议级 ping，上一轮之后完全没回应（没 pong 也没任何消息）
+// 才判定为真正断开的半开连接并回收（手机切后台、地铁断网最常见）。可用 HEARTBEAT_MS 覆盖（测试用）。
+const HEARTBEAT_MS = Math.max(200, Number(process.env.HEARTBEAT_MS) || 30000);
 const MAX_PAYLOAD = 96 * 1024;  // 单条消息上限（约 96KB，够语音分片与状态同步）
+// HTTP 长连接超时：Railway 前面有反向代理，Node 默认 5s 的 keep-alive 太短，
+// 代理复用连接时容易被 Node 先掐断；放宽到 120s / 125s（headersTimeout 必须 > keepAliveTimeout）。
+const KEEP_ALIVE_MS = 120000;
+const HEADERS_TIMEOUT_MS = 125000;
 
 const hub = new RoomHub();
 let nextId = 1;
@@ -76,7 +90,20 @@ const server = http.createServer((req, res) => {
 
   if (pathname === '/health' || pathname === '/') {
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, service: 'rope-duo-server', ...hub.stats(), agoraToken: agoraTokenStatus() }));
+    res.end(JSON.stringify({
+      ok: true,
+      service: 'rope-duo-server',
+      build: BUILD,
+      ...hub.stats(),
+      net: {
+        keepAliveMs: server.keepAliveTimeout,
+        headersMs: server.headersTimeout,
+        perMessageDeflate: false,
+        noDelay: true,
+        heartbeatMs: HEARTBEAT_MS
+      },
+      agoraToken: agoraTokenStatus()
+    }));
     return;
   }
   // 只有其他路径才返回默认文字
@@ -84,9 +111,34 @@ const server = http.createServer((req, res) => {
   res.end('rope-duo websocket server');
 });
 
-const wss = new WebSocketServer({ server, path: WS_PATH, maxPayload: MAX_PAYLOAD });
+// HTTP 长连接相关超时（必须在 listen 之前设置生效）
+server.keepAliveTimeout = KEEP_ALIVE_MS;
+server.headersTimeout = HEADERS_TIMEOUT_MS;
+server.requestTimeout = 0;     // 不限制慢请求
+server.timeout = 0;            // 不让 Node 默认 socket 空闲超时误伤长连接
+
+// 单实例运行：端口被占用时给出明确报错并退出，不做 cluster / 多进程
+server.on('error', (e) => {
+  if (e && e.code === 'EADDRINUSE') {
+    console.error(`[rope-duo] 端口 ${PORT} 已被占用：服务端必须单实例运行，请先停掉占用端口的旧进程`);
+    process.exit(1);
+  }
+  console.error('[rope-duo] server error', e);
+});
+
+// perMessageDeflate: false —— 状态包只有几十字节，禁用压缩省掉 CPU 与压缩缓冲带来的延迟
+const wss = new WebSocketServer({
+  server,
+  path: WS_PATH,
+  maxPayload: MAX_PAYLOAD,
+  perMessageDeflate: false
+});
 
 wss.on('connection', (ws, req) => {
+  // 每个新连接禁用 Nagle：小包立刻发出去，不被 Nagle + 延迟 ACK 攒成 200ms~1s 的突发
+  try { if (req && req.socket && req.socket.setNoDelay) req.socket.setNoDelay(true); } catch (_) { /* 忽略 */ }
+  try { if (ws._socket && ws._socket.setNoDelay) ws._socket.setNoDelay(true); } catch (_) { /* 忽略 */ }
+
   const client = {
     id: nextId++,
     ws,
@@ -96,6 +148,8 @@ wss.on('connection', (ws, req) => {
     name: '',
     skin: 0,
     alive: true,
+    fastTokens: null,             // 高频通道令牌桶（见 rooms.js relay）
+    fastAt: 0,
     ip: (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || ''
   };
   ws.__ropeClient = client;   // 心跳巡检用
@@ -104,104 +158,126 @@ wss.on('connection', (ws, req) => {
 
   ws.on('message', (raw) => {
     client.alive = true;
-    let msg;
+    // 整条消息的处理都包在 try-catch 里：单条坏消息只丢弃这一条，绝不能拖垮服务
     try {
-      msg = JSON.parse(raw.toString());
-    } catch (_) {
-      return;                       // 非 JSON 直接忽略，不信任客户端
-    }
-    if (!msg || typeof msg.t !== 'string') return;
-
-    // 建房 / 进房：{ t: 'hello', roomCode: '1234', create?: true, cid, name, skin }
-    // cid = 客户端本地持久 id：同一台设备重连时按它回到原座位，直接恢复对局
-    if (msg.t === 'hello') {
-      if (client.room) return;      // 已经在房间里，忽略重复 hello
-      client.name = String(msg.name || '').slice(0, 16);
-      client.skin = Number(msg.skin) || 0;
-      client.cid = String(msg.cid || '').slice(0, 48);
-      let r;
-      try {
-        r = hub.join(client, { ...msg, cid: client.cid });
-      } catch (e) {
-        console.error('[rope-duo] join 异常', e);
-        r = { ok: false, error: 'server_error' };
-      }
-      if (!r.ok) {
-        ws.send(JSON.stringify({ t: 'error', error: r.error }));
-        return;
-      }
-      ws.send(JSON.stringify({
-        t: 'welcome',
-        slot: r.slot,
-        roomCode: r.code,
-        peers: client.room.peers.filter(Boolean).length,
-        host: r.host,
-        hostSlot: r.hostSlot,
-        resumed: r.resumed,
-        level: r.level,
-        started: r.started,
-        others: r.others,
-        profiles: r.profiles
-      }));
-      return;
-    }
-
-    // 轻量心跳（客户端也可以发）
-    if (msg.t === 'ping') {
-      ws.send(JSON.stringify({ t: 'pong', at: Date.now() }));
-      return;
-    }
-    if (msg.t === 'bye') {
-      hub.leave(client);
-      ws.close();
-      return;
-    }
-
-    if (!client.room) return;       // 没进房间之前只允许 hello / ping
-
-    // 开局：向房间内两个人广播，只广播、不改房间状态
-    if (msg.t === 'start') {
-      try {
-        const r = hub.start(client);
-        if (!r.ok) ws.send(JSON.stringify({ t: 'error', error: r.error }));
-      } catch (e) {
-        console.error('[rope-duo] start 处理异常', e);
-        try { ws.send(JSON.stringify({ t: 'error', error: 'server_error' })); } catch (_) { /* 忽略 */ }
-      }
-      return;
-    }
-
-    try {
-      hub.relay(client, msg);
+      handleMessage(client, raw);
     } catch (e) {
-      // 单条消息转发失败绝不能连累房间状态
-      console.error('[rope-duo] relay 异常', e);
+      console.error('[rope-duo] 消息处理异常（已忽略该条消息）', e && (e.stack || e.message || e));
     }
   });
 
-  ws.on('close', () => hub.leave(client));
-  ws.on('error', () => hub.leave(client));
+  ws.on('close', () => { hub.leave(client); });
+  ws.on('error', () => {
+    // 单连接出错（ECONNRESET / EPIPE…）：清理座位并回收 socket，绝不让错误冒泡崩进程
+    try { hub.leave(client); } catch (_) { /* 忽略 */ }
+    try { ws.terminate(); } catch (_) { /* 忽略 */ }
+  });
 });
 
-// 心跳巡检：清理半开连接（手机切后台、地铁断网最常见）
+function sendJson(ws, obj) {
+  try {
+    if (ws.readyState === 1) ws.send(JSON.stringify(obj));
+  } catch (_) { /* 忽略 */ }
+}
+
+function handleMessage(client, raw) {
+  const ws = client.ws;
+  let msg;
+  try {
+    msg = JSON.parse(raw.toString());
+  } catch (_) {
+    return;                       // 非 JSON 直接忽略，不信任客户端
+  }
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg) || typeof msg.t !== 'string') return;
+
+  // 建房 / 进房：{ t: 'hello', roomCode: '1234', create?: true, cid, name, skin }
+  // cid = 客户端本地持久 id：同一台设备重连时按它回到原座位，直接恢复对局
+  if (msg.t === 'hello') {
+    if (client.room) return;      // 已经在房间里，忽略重复 hello
+    client.name = String(msg.name || '').slice(0, 16);
+    client.skin = Number(msg.skin) || 0;
+    client.cid = String(msg.cid || '').slice(0, 48);
+    let r;
+    try {
+      r = hub.join(client, { roomCode: msg.roomCode, create: !!msg.create, cid: client.cid });
+    } catch (e) {
+      console.error('[rope-duo] join 异常', e);
+      r = { ok: false, error: 'server_error' };
+    }
+    if (!r.ok) {
+      sendJson(ws, { t: 'error', error: r.error });
+      return;
+    }
+    sendJson(ws, {
+      t: 'welcome',
+      slot: r.slot,
+      roomCode: r.code,
+      peers: client.room.peers.filter(Boolean).length,
+      host: r.host,
+      hostSlot: r.hostSlot,
+      resumed: r.resumed,
+      level: r.level,
+      started: r.started,
+      others: r.others,
+      profiles: r.profiles
+    });
+    return;
+  }
+
+  // 轻量应用层心跳：原样带回客户端时间戳 ts，客户端据此计算 RTT（弱网自动降频用）
+  if (msg.t === 'ping') {
+    const ts = Number.isFinite(Number(msg.ts)) ? Number(msg.ts) : undefined;
+    sendJson(ws, { t: 'pong', ts, at: Date.now() });
+    return;
+  }
+  if (msg.t === 'bye') {
+    hub.leave(client);
+    try { ws.close(); } catch (_) { /* 忽略 */ }
+    return;
+  }
+
+  if (!client.room) return;       // 没进房间之前只允许 hello / ping / bye
+
+  // 开局：发送者本机已经立即进入，服务端只转发给房间里的其他人
+  if (msg.t === 'start') {
+    try {
+      const r = hub.start(client);
+      if (!r.ok) sendJson(ws, { t: 'error', error: r.error });
+    } catch (e) {
+      console.error('[rope-duo] start 处理异常', e);
+      sendJson(ws, { t: 'error', error: 'server_error' });
+    }
+    return;
+  }
+
+  // 其余消息按高频 / 低频规则转发给同房间其他玩家（不回显）
+  hub.relay(client, msg);
+}
+
+// 心跳巡检：清理半开连接（手机切后台、地铁断网最常见）。
+// 一轮没任何回应就判死：ws.terminate() 会触发 close → hub.leave 释放座位。
 const beat = setInterval(() => {
   for (const ws of wss.clients) {
     const client = ws.__ropeClient;
     if (!client) continue;
     if (client.alive === false) {
-      ws.terminate();
+      try { ws.terminate(); } catch (_) { /* 忽略 */ }
       continue;
     }
     client.alive = false;
-    try { ws.ping(); } catch (_) { /* 忽略 */ }
+    try { ws.ping(); } catch (_) {
+      try { ws.terminate(); } catch (_2) { /* 忽略 */ }
+    }
   }
 }, HEARTBEAT_MS);
 beat.unref();
 
 server.listen(PORT, HOST, () => {
   console.log(`[rope-duo] ws://${HOST}:${PORT}${WS_PATH}  (health: http://${HOST}:${PORT}/health)`);
-  console.log(`[rope-duo] build 20261229-2 | GET /agora-token 已注册 | agora-token=${RtcTokenBuilder ? 'OK' : 'LOAD_FAILED(' + agoraTokenLoadError + ')'}`
+  console.log(`[rope-duo] build ${BUILD} | GET /agora-token 已注册 | agora-token=${RtcTokenBuilder ? 'OK' : 'LOAD_FAILED(' + agoraTokenLoadError + ')'}`
     + ` | AGORA_APP_ID=${process.env.AGORA_APP_ID ? '已配置' : '缺失'} | AGORA_APP_CERT=${process.env.AGORA_APP_CERT ? '已配置' : '缺失'}`);
+  console.log(`[rope-duo] net: keepAliveTimeout=${server.keepAliveTimeout} headersTimeout=${server.headersTimeout}`
+    + ` perMessageDeflate=off noDelay=on heartbeat=${HEARTBEAT_MS}ms single-instance`);
 });
 
 // —— 动态语音 Token：GET /agora-token?channel=game&uid=1000 ——
@@ -275,12 +351,6 @@ function handleAgoraToken(req, res) {
   }
 }
 
-// Railway 前面的反向代理对空闲连接更敏感：HTTP 层保活放宽，
-// WebSocket 靠上面的 30s ping 维持；两者一起保证长连接不被中间层掐掉。
-server.keepAliveTimeout = 120000;
-server.headersTimeout = 125000;
-server.requestTimeout = 0;
-
 function shutdown(signal) {
   console.log(`[rope-duo] ${signal} 收到，正在关闭…`);
   clearInterval(beat);
@@ -292,3 +362,10 @@ function shutdown(signal) {
 }
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
+// 兜底：别让漏网的异常把单实例服务整个带走（记录日志后继续服务）
+process.on('uncaughtException', (e) => {
+  console.error('[rope-duo] uncaughtException（服务继续运行）', e && (e.stack || e));
+});
+process.on('unhandledRejection', (e) => {
+  console.error('[rope-duo] unhandledRejection（服务继续运行）', e && (e.stack || e));
+});

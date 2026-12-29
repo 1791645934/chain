@@ -2,21 +2,85 @@
 // 规则：
 //  · 一方掉线后房间不清空，留下的人自动继任房主；
 //  · 掉线方用同一房间码重连时按 cid 回到原座位，直接恢复对局；
-//  · 两人都离开后房间再保留一段时间（GL）等待重连，超时才回收。
+//  · 同一 cid（同一台设备/同一个玩家）建立新连接时，旧连接立刻让出席位并被关闭，
+//    不管旧连接挂在原房间还是别的房间，都不会残留占位；
+//  · 两人都离开后房间再保留一段时间（GRACE_MS）等待重连，超时才回收。
 const MAX_PEERS = 2;
 const ROOM_CODE_RE = /^\d{4}$/;
-const GRACE_MS = 120000;   // 房间空置保留时长：2 分钟内重连都能回原房间
+const GRACE_MS = 600000;   // 房间空置保留时长：10 分钟内重连都能回原房间、原关卡
+
+// —— 高频状态通道（位置/速度/朝向/输入）——
+// 只按房间转发给「其他人」、绝不回显给发送者；白名单裁剪：客户端多塞的字段
+// （关卡数据、绳子全量点、大对象……）一律丢掉，不往下传。
+const FAST_TYPES = new Set(['state', 'input']);
+// 高频通道限速：令牌桶。30Hz 状态 + 输入变化/按住补发约 40 条/秒，
+// 桶容量 30 允许按键边沿瞬时突发；上限 60 条/秒，超出的直接丢，不排队不攒包。
+const FAST_RATE = 60;
+const FAST_BURST = 30;
+
+function toInt(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? (n | 0) : 0;
+}
+
+// 把高频消息裁成「只有必要字段」的最小对象；字段非法返回 null（整包丢弃）
+// 同时兼容旧版前端字段：新版前端只发紧凑字段（f / fc / iv / k），旧版发的布尔字段按需收敛后保留。
+function sanitizeFast(type, msg) {
+  if (type === 'input') {
+    let k;
+    if (msg.k != null && Number.isFinite(Number(msg.k))) {
+      k = toInt(msg.k) & 0x3f;
+    } else {
+      // 旧版前端：{ left, right, jumpHeld, jumpPressed, crawlHeld, crawlPressed } 折算成位掩码
+      k = (msg.left ? 1 : 0) | (msg.right ? 2 : 0) |
+        (msg.jumpHeld ? 4 : 0) | (msg.jumpPressed ? 8 : 0) |
+        (msg.crawlHeld ? 16 : 0) | (msg.crawlPressed ? 32 : 0);
+    }
+    const out = { t: 'input', seq: toInt(msg.seq), k };
+    return out;
+  }
+  if (type !== 'state') return null;
+  const x = Number(msg.x);
+  const y = Number(msg.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;   // 没有坐标的状态包没有意义
+  const out = { t: 'state', x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 };
+  if (msg.seq != null) out.seq = toInt(msg.seq);
+  if (msg.ts != null && Number.isFinite(Number(msg.ts))) out.ts = Number(msg.ts);
+  for (const key of ['vx', 'vy', 'h']) {
+    if (msg[key] != null && Number.isFinite(Number(msg[key]))) out[key] = Math.round(Number(msg[key]) * 10) / 10;
+  }
+  if (msg.f != null && Number.isFinite(Number(msg.f))) out.f = toInt(msg.f) & 0xff;
+  if (msg.fc != null && Number.isFinite(Number(msg.fc))) out.fc = Number(msg.fc) < 0 ? -1 : 1;
+  if (msg.iv != null && Number.isFinite(Number(msg.iv))) out.iv = Math.max(0, Math.min(99, Number(msg.iv)));
+  // —— 旧版前端兼容字段（新版不再发送；只保留固定几个，值做 0/1 或 ±1 收敛）——
+  for (const key of ['falling', 'crawling', 'ground', 'climb']) {
+    if (msg[key] != null) out[key] = msg[key] ? 1 : 0;
+  }
+  for (const key of ['facing', 'climbDir']) {
+    if (msg[key] != null && Number.isFinite(Number(msg[key]))) out[key] = Number(msg[key]) < 0 ? -1 : 1;
+  }
+  if (msg.inv != null && Number.isFinite(Number(msg.inv))) out.inv = Math.max(0, Math.min(99, Number(msg.inv)));
+  return out;
+}
 
 class RoomHub {
   constructor() {
     this.rooms = new Map();   // code -> room
     this.grace = new Map();   // code -> 回收定时器
+    this.byCid = new Map();   // cid -> 当前持有该玩家身份的连接（同一玩家只允许一条活跃连接）
+    this.counters = { relayed: 0, fastDropped: 0, replaced: 0 };
   }
 
   stats() {
     let players = 0;
     for (const r of this.rooms.values()) players += r.peers.filter(Boolean).length;
-    return { rooms: this.rooms.size, players };
+    return {
+      rooms: this.rooms.size,
+      players,
+      relayed: this.counters.relayed,
+      fastDropped: this.counters.fastDropped,
+      replaced: this.counters.replaced
+    };
   }
 
   // 生成一个没被占用的 4 位房间码
@@ -46,6 +110,42 @@ class RoomHub {
     return room;
   }
 
+  // 同一玩家的旧连接让位：从房间摘除 + 通知旧客户端「已被顶替」+ 关掉旧 socket
+  // targetCode = 新连接即将加入的房间码：
+  //  · 旧连接就在目标房间 → 原地摘位（不通知对方、房主不变），后面 join 接管同一座位；
+  //  · 旧连接挂在别的房间 → 走正常 leave（通知对方 + 必要时移交房主、空房间进回收倒计时）。
+  evict(old, targetCode) {
+    if (!old) return;
+    if (old.cid && this.byCid.get(old.cid) === old) this.byCid.delete(old.cid);
+    if (old.room) {
+      if (old.room.code === targetCode) {
+        const r = old.room;
+        if (r.peers[old.slot] === old) r.peers[old.slot] = null;
+        old.room = null;
+        old.slot = -1;
+      } else {
+        this.leave(old);
+      }
+    }
+    this.counters.replaced++;
+    const sock = old.ws;
+    if (!sock) return;
+    try {
+      if (sock.readyState === 1) {
+        // 先告知原因：旧客户端收到 replaced 后不再自动重连，避免两个页面互相抢座位
+        sock.send(JSON.stringify({ t: 'replaced' }));
+        sock.close(4001, 'replaced');
+      } else {
+        sock.terminate();
+      }
+    } catch (_) { /* 忽略 */ }
+    // 兜底：1.5 秒后还没关掉的旧 socket 直接掐断，绝不留僵尸连接
+    const timer = setTimeout(() => {
+      try { sock.terminate(); } catch (_) { /* 忽略 */ }
+    }, 1500);
+    if (timer.unref) timer.unref();
+  }
+
   /**
    * 客户端加入（或创建）房间
    * @returns {{ ok: boolean, code?: string, slot?: number, error?: string,
@@ -57,23 +157,32 @@ class RoomHub {
     if (!code) return { ok: false, error: 'bad_code' };
     if (!ROOM_CODE_RE.test(code)) return { ok: false, error: 'bad_code' };
 
+    const myCid = cid ? String(cid) : '';
     let room = this.rooms.get(code);
+
+    // 目标房间已满、且里面没有我的历史座位 → 直接报满，不白白踢掉旧连接
+    if (room && !room.peers.includes(null) && !(myCid && room.cids.indexOf(myCid) >= 0)) {
+      return { ok: false, error: 'room_full' };
+    }
+
+    // —— 同一玩家（cid）的新连接：先顶掉旧连接，旧连接立刻让出席位 ——
+    if (myCid) {
+      const prev = this.byCid.get(myCid);
+      if (prev && prev !== client) this.evict(prev, code);
+    }
+
     if (!room) room = this.createRoom(code);
     this.clearGrace(code);              // 房间重新有人，取消回收
 
     // —— 优先按 cid 回到原座位：掉线重连直接放行，不需要对方确认 ——
     let slot = -1;
     let resumed = false;
-    const myCid = cid ? String(cid) : '';
     if (myCid) {
       const old = room.cids.indexOf(myCid);
       if (old >= 0) {
-        // 同一台设备还挂着一条旧连接（切后台再回来很常见）：接管座位
+        // 同一台设备还挂着一条旧连接（正常情况下上面 evict 已处理，这里双保险）
         const stale = room.peers[old];
-        if (stale && stale !== client) {
-          room.peers[old] = null;
-          try { stale.ws.close(); } catch (_) { /* 忽略 */ }
-        }
+        if (stale && stale !== client) this.evict(stale, code);
         slot = old;
         resumed = true;
       }
@@ -84,7 +193,8 @@ class RoomHub {
     }
 
     room.peers[slot] = client;
-    if (myCid) room.cids[slot] = myCid;
+    room.cids[slot] = myCid || null;    // 没带 cid 的新玩家占座后清掉旧 cid，避免旧设备回来误踢
+    if (myCid) this.byCid.set(myCid, client);
     room.profiles[slot] = { name: client.name || '', skin: client.skin | 0 };
     client.room = room;
     client.slot = slot;
@@ -141,6 +251,7 @@ class RoomHub {
     room.peers[slot] = null;
     client.room = null;
     client.slot = -1;
+    if (client.cid && this.byCid.get(client.cid) === client) this.byCid.delete(client.cid);
 
     const remaining = [];
     for (let i = 0; i < MAX_PEERS; i++) {
@@ -183,16 +294,17 @@ class RoomHub {
     }
   }
 
-  // 开局广播：只发消息，绝不动房间状态（不清座位、不断线）
+  // 开局：记下房间进度，只转发给房间里的「其他玩家」。
+  // 发送者本机点下去就已经立即进入选关，不再等服务端回显，所以这里不回发给发送者。
   start(client) {
     const room = client.room;
     if (!room) return { ok: false, error: 'not_in_room' };
-    const n = room.peers.filter(Boolean).length;
-    if (n < 2) return { ok: false, error: 'need_peer' };
+    if (room.peers.filter(Boolean).length < 2) return { ok: false, error: 'need_peer' };
     room.started = true;
     for (const peer of room.peers) {
-      if (!peer || peer.ws.readyState !== 1) continue;
-      send(peer, { t: 'start', by: client.slot });
+      if (!peer || peer === client) continue;
+      if (peer.ws.readyState !== 1) continue;
+      send(peer, { t: 'start', by: client.slot, from: client.slot });
     }
     return { ok: true };
   }
@@ -201,30 +313,91 @@ class RoomHub {
   relay(client, msg) {
     const room = client.room;
     if (!room) return;
-    // 记录进度和形象，重连的人一进来就能同步到同一关、同一只角色
-    if (msg.t === 'level') {
+    const type = msg.t;
+
+    // —— 高频状态通道：白名单裁剪 + 限速 + 立即转发给同房间其他人 ——
+    if (FAST_TYPES.has(type)) {
+      const nowT = Date.now();
+      if (client.fastTokens == null) { client.fastTokens = FAST_BURST; client.fastAt = nowT; }
+      const elapsed = Math.max(0, nowT - client.fastAt) / 1000;
+      if (elapsed > 0) {
+        client.fastTokens = Math.min(FAST_BURST, client.fastTokens + elapsed * FAST_RATE);
+        client.fastAt = nowT;
+      }
+      if (client.fastTokens < 1) { this.counters.fastDropped++; return; }
+      client.fastTokens -= 1;
+      const out = sanitizeFast(type, msg);
+      if (!out) { this.counters.fastDropped++; return; }
+      out.from = client.slot;
+      this.deliver(room, client, out);
+      return;
+    }
+
+    // —— 低频消息：文字 / 表情 / 嘀咕 / 选关 / 事件 ——
+    // 发送者本机已经立即显示，这里只转发给房间里的其他人
+    let out;
+    if (type === 'level') {
       const i = Number(msg.index);
+      // 记录进度：重连的人一进来就能同步到同一关
       if (Number.isFinite(i) && i >= -1) room.level = i | 0;   // -1 = 回到选关，房间不再处于对局中
-    } else if (msg.t === 'profile') {
+      out = { t: 'level', index: Number.isFinite(i) ? (i | 0) : -1 };
+    } else if (type === 'profile') {
+      // 记录形象：重连的人一进来就能同步到同一只角色
       room.profiles[client.slot] = {
         name: String(msg.name || '').slice(0, 16),
         skin: Number(msg.skin) || 0
       };
+      out = { t: 'profile', name: room.profiles[client.slot].name, skin: room.profiles[client.slot].skin };
+    } else if (type === 'chat') {
+      const text = String(msg.text == null ? '' : msg.text).slice(0, 80);
+      if (!text.trim()) return;
+      out = { t: 'chat', text, mid: String(msg.mid == null ? '' : msg.mid).slice(0, 40) };
+    } else if (type === 'emoji') {
+      const id = Number(msg.id);
+      if (!Number.isFinite(id) || id < 0 || id > 63) return;
+      out = { t: 'emoji', id: id | 0, mid: String(msg.mid == null ? '' : msg.mid).slice(0, 40) };
+    } else if (type === 'mutter') {
+      const text = String(msg.text == null ? '' : msg.text).slice(0, 40);
+      if (!text) return;
+      out = {
+        t: 'mutter',
+        text,
+        cat: String(msg.cat == null ? 'walk' : msg.cat).slice(0, 16),
+        mid: String(msg.mid == null ? '' : msg.mid).slice(0, 40)
+      };
+    } else {
+      // 其他低频事件（cake / checkpoint / respawn / crate / monster / voice …）原样转发
+      out = { ...msg, t: type };
+    }
+    out.from = client.slot;
+    this.deliver(room, client, out);
+  }
+
+  // 立即发给房间里的其他人（绝不回显给发送者）；JSON 只序列化一次
+  deliver(room, sender, out) {
+    let data;
+    try {
+      data = JSON.stringify(out);
+    } catch (_) {
+      return;
     }
     for (const peer of room.peers) {
-      if (!peer || peer === client) continue;
-      if (peer.ws.readyState !== 1) continue;
-      send(peer, { ...msg, from: client.slot });
+      if (!peer || peer === sender) continue;
+      if (!peer.ws || peer.ws.readyState !== 1) continue;
+      try {
+        peer.ws.send(data);
+        this.counters.relayed++;
+      } catch (_) { /* 连接已经断了，交给心跳回收 */ }
     }
   }
 }
 
 function send(client, obj) {
   try {
-    client.ws.send(JSON.stringify(obj));
+    if (client.ws.readyState === 1) client.ws.send(JSON.stringify(obj));
   } catch (_) {
     /* 连接已经断了，交给心跳回收 */
   }
 }
 
-module.exports = { RoomHub, MAX_PEERS };
+module.exports = { RoomHub, MAX_PEERS, FAST_TYPES };
