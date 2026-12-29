@@ -48,7 +48,7 @@ function agoraTokenStatus() {
   };
 }
 
-const BUILD = '20261229-3';
+const BUILD = '20261230-1';
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '0.0.0.0';
 const WS_PATH = process.env.WS_PATH || '/ws';
@@ -166,10 +166,21 @@ wss.on('connection', (ws, req) => {
     }
   });
 
-  ws.on('close', () => { hub.leave(client); });
+  ws.on('close', () => {
+    // 掉线（非主动 bye）：保留房间 GRACE_MS 等重连
+    const info = hub.leave(client);
+    if (info && info.left) {
+      console.log(`[room] leave(disconnect) id=${client.id} cid=${client.cid || '-'} roomId=${info.code} slot=${info.slot} destroyed=${!!info.destroyed} remaining=${info.remaining || 0}`);
+    }
+  });
   ws.on('error', () => {
     // 单连接出错（ECONNRESET / EPIPE…）：清理座位并回收 socket，绝不让错误冒泡崩进程
-    try { hub.leave(client); } catch (_) { /* 忽略 */ }
+    try {
+      const info = hub.leave(client);
+      if (info && info.left) {
+        console.log(`[room] leave(error) id=${client.id} cid=${client.cid || '-'} roomId=${info.code} slot=${info.slot} destroyed=${!!info.destroyed} remaining=${info.remaining || 0}`);
+      }
+    } catch (_) { /* 忽略 */ }
     try { ws.terminate(); } catch (_) { /* 忽略 */ }
   });
 });
@@ -192,22 +203,27 @@ function handleMessage(client, raw) {
 
   // 建房 / 进房：{ t: 'hello', roomCode: '1234', create?: true, cid, name, skin }
   // cid = 客户端本地持久 id：同一台设备重连时按它回到原座位，直接恢复对局
+  // 同一连接允许再次 hello 换房/重新建房：hub.join 会先退出旧房（空房立即销毁，不留旧房主状态），再加入目标房间
   if (msg.t === 'hello') {
-    if (client.room) return;      // 已经在房间里，忽略重复 hello
     client.name = String(msg.name || '').slice(0, 16);
     client.skin = Number(msg.skin) || 0;
     client.cid = String(msg.cid || '').slice(0, 48);
+    const reqRoom = String(msg.roomCode == null ? '' : msg.roomCode).trim();
     let r;
     try {
-      r = hub.join(client, { roomCode: msg.roomCode, create: !!msg.create, cid: client.cid });
+      r = hub.join(client, { roomCode: reqRoom, create: !!msg.create, cid: client.cid });
     } catch (e) {
       console.error('[rope-duo] join 异常', e);
       r = { ok: false, error: 'server_error' };
     }
     if (!r.ok) {
+      console.log(`[room] ${msg.create ? 'create' : 'join'} FAIL id=${client.id} cid=${client.cid || '-'} roomId=${msg.create ? '(auto)' : reqRoom} error=${r.error}`);
       sendJson(ws, { t: 'error', error: r.error });
       return;
     }
+    console.log(`[room] ${r.leftFrom ? 'switch' : (msg.create ? 'create' : 'join')} id=${client.id} cid=${client.cid || '-'}`
+      + ` roomId=${r.code} slot=${r.slot} host=${r.host} resumed=${r.resumed} peers=${client.room.peers.filter(Boolean).length}`
+      + (r.leftFrom ? ` leftRoomId=${r.leftFrom} destroyedOld=${r.leftDestroyed}` : ''));
     sendJson(ws, {
       t: 'welcome',
       slot: r.slot,
@@ -231,7 +247,11 @@ function handleMessage(client, raw) {
     return;
   }
   if (msg.t === 'bye') {
-    hub.leave(client);
+    // 主动退房：空房立刻销毁（不等 GRACE_MS）
+    const info = hub.leave(client, { destroyIfEmpty: true });
+    if (info && info.left) {
+      console.log(`[room] leave(bye) id=${client.id} cid=${client.cid || '-'} roomId=${info.code} slot=${info.slot} destroyed=${!!info.destroyed} remaining=${info.remaining || 0}`);
+    }
     try { ws.close(); } catch (_) { /* 忽略 */ }
     return;
   }

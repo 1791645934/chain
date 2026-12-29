@@ -8,6 +8,7 @@
 const MAX_PEERS = 2;
 const ROOM_CODE_RE = /^\d{4}$/;
 const GRACE_MS = 600000;   // 房间空置保留时长：10 分钟内重连都能回原房间、原关卡
+const MOVE_TTL_MS = 15000; // 「房主主动换房」的旧房码跟随有效期：兜住双方同时互输对方房码的交叉竞态
 
 // —— 高频状态通道（位置/速度/朝向/输入）——
 // 只按房间转发给「其他人」、绝不回显给发送者；白名单裁剪：客户端多塞的字段
@@ -68,7 +69,34 @@ class RoomHub {
     this.rooms = new Map();   // code -> room
     this.grace = new Map();   // code -> 回收定时器
     this.byCid = new Map();   // cid -> 当前持有该玩家身份的连接（同一玩家只允许一条活跃连接）
+    this.moved = new Map();   // 旧房码 -> { to, at }：房主主动换房后短时间内的跟随目标
+    this.recentLeft = new Map(); // cid -> { code, at }：刚主动退掉并销毁掉的空房码
     this.counters = { relayed: 0, fastDropped: 0, replaced: 0 };
+  }
+
+  // 记录「房间 from 里的房主主动换到了 to」：短时间内有人拿旧房码来加入时直接跟到 to
+  recordMove(from, to) {
+    if (!from || !to || from === to) return;
+    this.moved.set(String(from), { to: String(to), at: Date.now() });
+    if (this.moved.size > 300) {
+      const cutoff = Date.now() - MOVE_TTL_MS;
+      for (const [k, v] of this.moved) {
+        if (v.at < cutoff) this.moved.delete(k);
+      }
+      while (this.moved.size > 300) {
+        const first = this.moved.keys().next().value;
+        this.moved.delete(first);
+      }
+    }
+  }
+
+  // 旧房码 → 现在应该加入的房间码（没有记录 / 已过期 / 新房间已不存在 → null）
+  movedTarget(code) {
+    const mv = this.moved.get(code);
+    if (!mv) return null;
+    if (Date.now() - mv.at > MOVE_TTL_MS) { this.moved.delete(code); return null; }
+    if (!mv.to || !this.rooms.has(mv.to)) return null;
+    return mv.to;
   }
 
   stats() {
@@ -83,13 +111,15 @@ class RoomHub {
     };
   }
 
-  // 生成一个没被占用的 4 位房间码
+  // 生成一个没被任何房间占用的 4 位房间码（绝不复用别人还没满的房间，避免新人被塞进别人的房间）
   newCode() {
     for (let i = 0; i < 200; i++) {
       const code = String(1000 + Math.floor(Math.random() * 9000));
-      const room = this.rooms.get(code);
-      if (!room) return code;
-      if (room.peers.filter(Boolean).length < MAX_PEERS) return code;
+      if (!this.rooms.has(code)) return code;
+    }
+    for (let n = 1000; n <= 9999; n++) {
+      const code = String(n);
+      if (!this.rooms.has(code)) return code;
     }
     return null;
   }
@@ -113,7 +143,8 @@ class RoomHub {
   // 同一玩家的旧连接让位：从房间摘除 + 通知旧客户端「已被顶替」+ 关掉旧 socket
   // targetCode = 新连接即将加入的房间码：
   //  · 旧连接就在目标房间 → 原地摘位（不通知对方、房主不变），后面 join 接管同一座位；
-  //  · 旧连接挂在别的房间 → 走正常 leave（通知对方 + 必要时移交房主、空房间进回收倒计时）。
+  //  · 旧连接挂在别的房间 → 走正常 leave（通知对方 + 必要时移交房主），
+  //    旧房如果因此变空立刻销毁（destroyIfEmpty），不留旧房主状态。
   evict(old, targetCode) {
     if (!old) return;
     if (old.cid && this.byCid.get(old.cid) === old) this.byCid.delete(old.cid);
@@ -124,7 +155,7 @@ class RoomHub {
         old.room = null;
         old.slot = -1;
       } else {
-        this.leave(old);
+        this.leave(old, { destroyIfEmpty: true });
       }
     }
     this.counters.replaced++;
@@ -153,19 +184,63 @@ class RoomHub {
    *             level?: number, started?: boolean, others?: Array, profiles?: Array }}
    */
   join(client, { roomCode, create, cid }) {
-    const code = create ? this.newCode() : String(roomCode || '').trim();
-    if (!code) return { ok: false, error: 'bad_code' };
-    if (!ROOM_CODE_RE.test(code)) return { ok: false, error: 'bad_code' };
-
+    const createMode = !!create;
+    let wanted = String(roomCode == null ? '' : roomCode).trim();
     const myCid = cid ? String(cid) : '';
+    if (!createMode && !ROOM_CODE_RE.test(wanted)) return { ok: false, error: 'bad_code' };
+
+    // 旧房码跟随：对方刚主动换到别的房间（旧空房已销毁），拿旧房码来加入的人直接跟到新房，
+    // 避免「两人同时创建后互输对方房间码」交叉竞态时各进各的空房。
+    if (!createMode) {
+      const follow = this.movedTarget(wanted);
+      if (follow) wanted = follow;
+    }
+
+    // —— 同一条连接已经在某个房间里 ——
+    //  · 目标还是当前房间（且不是重新建房）→ 幂等：刷新资料后原座位返回；
+    if (client.room && !createMode && client.room.code === wanted) {
+      const old = client.room;
+      const slot0 = client.slot;
+      this.clearGrace(old.code);
+      if (myCid) { old.cids[slot0] = myCid; this.byCid.set(myCid, client); }
+      old.profiles[slot0] = { name: client.name || '', skin: client.skin | 0 };
+      return this.summary(old, slot0, true, '', false);
+    }
+
+    // 目标房间已满且里面没有我的历史座位 → 直接报满，不白白退出当前房间
+    if (!createMode) {
+      const tgt = this.rooms.get(wanted);
+      if (tgt && !tgt.peers.includes(null) && !(myCid && tgt.cids.indexOf(myCid) >= 0)) {
+        return { ok: false, error: 'room_full' };
+      }
+    }
+
+    //  · 否则（换房 / 重新建房）：先把这条连接从旧房间移除并清掉旧房主状态，
+    //    旧房如果因此变空立刻销毁（不留空壳房）；有人留在旧房则正常移交房主并通知对方。
+    let leftFrom = '';
+    let leftDestroyed = false;
+    if (client.room) {
+      leftFrom = client.room.code;
+      const info = this.leave(client, { destroyIfEmpty: true });
+      leftDestroyed = !!(info && info.destroyed);
+    }
+
+    let code;
+    if (createMode) {
+      code = this.newCode();           // 脱离旧房之后再取新码，保证拿到的是没人用的房间号
+      if (!code) return { ok: false, error: 'server_error' };
+    } else {
+      code = wanted;
+    }
+
     let room = this.rooms.get(code);
 
-    // 目标房间已满、且里面没有我的历史座位 → 直接报满，不白白踢掉旧连接
+    // 离开旧房后目标可能已变化（极端并发）：再确认一次满员
     if (room && !room.peers.includes(null) && !(myCid && room.cids.indexOf(myCid) >= 0)) {
       return { ok: false, error: 'room_full' };
     }
 
-    // —— 同一玩家（cid）的新连接：先顶掉旧连接，旧连接立刻让出席位 ——
+    // —— 同一玩家（cid）的另一条旧连接：先顶掉旧连接，旧连接立刻让出席位 ——
     if (myCid) {
       const prev = this.byCid.get(myCid);
       if (prev && prev !== client) this.evict(prev, code);
@@ -199,7 +274,17 @@ class RoomHub {
     client.room = room;
     client.slot = slot;
 
-    // 房主判定：房主位有人就不动；房主位空着（房主掉线了），这次进来的人接管
+    // 记录换房轨迹：旧空房刚被房主主动销毁的，短时间内拿旧房码来加入的人直接跟到新房
+    if (leftFrom && leftDestroyed && leftFrom !== room.code) this.recordMove(leftFrom, room.code);
+    if (myCid) {
+      const rl = this.recentLeft.get(myCid);
+      if (rl) {
+        this.recentLeft.delete(myCid);
+        if (Date.now() - rl.at < MOVE_TTL_MS && rl.code !== room.code) this.recordMove(rl.code, room.code);
+      }
+    }
+
+    // 房主判定：房主位有人就不动；房主位空着（房主掉线了/刚退出），这次进来的人接管
     if (!room.peers[room.hostSlot]) room.hostSlot = slot;
 
     // 通知房内另一位：有人进来 / 有人重连回来
@@ -218,15 +303,19 @@ class RoomHub {
       });
     }
 
+    return this.summary(room, slot, resumed, leftFrom, leftDestroyed);
+  }
+
+  // 组装 join 的返回（也供 server.js 打日志：leftFrom / leftDestroyed 记录换房前的旧房）
+  summary(room, slot, resumed, leftFrom, leftDestroyed) {
     const others = [];
     for (let i = 0; i < MAX_PEERS; i++) {
       if (i === slot || !room.peers[i]) continue;
       others.push({ slot: i, ...(room.profiles[i] || { name: '', skin: 0 }) });
     }
-
     return {
       ok: true,
-      code,
+      code: room.code,
       slot,
       resumed,
       host: room.hostSlot === slot,
@@ -234,19 +323,23 @@ class RoomHub {
       level: room.level,
       started: room.started,
       others,
-      profiles: room.profiles.slice()
+      profiles: room.profiles.slice(),
+      leftFrom: leftFrom || '',
+      leftDestroyed: !!leftDestroyed
     };
   }
 
-  // 离开：座位清空但房间保留；房主走了就把房主移交给留下的人
-  leave(client) {
+  // 离开：座位清空；房主走了就把房主移交给留下的人。
+  // opts.destroyIfEmpty=true（主动退房 / 换房 / bye）：房间空了立刻销毁并取消回收计时；
+  // 默认（掉线 / 断线）：空房保留 GRACE_MS 等待重连。
+  leave(client, opts) {
     const room = client.room;
-    if (!room) return;
+    if (!room) return { left: false };
     const slot = client.slot;
     if (room.peers[slot] !== client) {
       client.room = null;
       client.slot = -1;
-      return;
+      return { left: false };
     }
     room.peers[slot] = null;
     client.room = null;
@@ -269,10 +362,31 @@ class RoomHub {
           host: i === room.hostSlot
         });
       }
-      return;
+      this.clearGrace(room.code);
+      return { left: true, code: room.code, slot, destroyed: false, remaining: remaining.length, hostSlot: room.hostSlot };
     }
-    // 两个人都走了：房间先留着，等他们用同一房间码回来
+    // 没人了：主动退房/换房 → 立刻销毁空房；掉线 → 保留一段时间等重连
+    if (opts && opts.destroyIfEmpty) {
+      this.destroyRoom(room.code);
+      if (client.cid) {
+        this.recentLeft.set(client.cid, { code: room.code, at: Date.now() });
+        if (this.recentLeft.size > 300) {
+          const cutoff = Date.now() - MOVE_TTL_MS;
+          for (const [k, v] of this.recentLeft) {
+            if (v.at < cutoff) this.recentLeft.delete(k);
+          }
+        }
+      }
+      return { left: true, code: room.code, slot, destroyed: true, remaining: 0 };
+    }
     this.scheduleCleanup(room.code);
+    return { left: true, code: room.code, slot, destroyed: false, remaining: 0, graced: true };
+  }
+
+  // 立刻销毁房间（连同回收计时器）
+  destroyRoom(code) {
+    this.clearGrace(code);
+    return this.rooms.delete(code);
   }
 
   scheduleCleanup(code) {
