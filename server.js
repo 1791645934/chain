@@ -3,10 +3,19 @@
 //
 // 启动：PORT=8080 node server.js
 // 健康检查：GET /health
+// 动态语音 Token：GET /agora-token?channel=game&uid=1000（读 AGORA_APP_ID / AGORA_APP_CERT）
 // 游戏连接：ws://host/ws
 const http = require('http');
 const { WebSocketServer } = require('ws');
 const { RoomHub } = require('./src/rooms');
+
+// 声网 Token 生成器：密钥只放服务端环境变量，客户端每次进频道前现取。
+// 依赖缺失（比如没跑 npm install）时只影响 /agora-token，/ws 联机撮合照常工作。
+let RtcTokenBuilder = null;
+let RtcRole = null;
+try {
+  ({ RtcTokenBuilder, RtcRole } = require('agora-token'));
+} catch (_) { /* 忽略 */ }
 
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -18,6 +27,11 @@ const hub = new RoomHub();
 let nextId = 1;
 
 const server = http.createServer((req, res) => {
+  const pathname = String(req.url || '').split('?')[0];
+  if (pathname === '/agora-token') {
+    handleAgoraToken(req, res);
+    return;
+  }
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ ok: true, service: 'rope-duo-server', ...hub.stats() }));
@@ -144,6 +158,75 @@ beat.unref();
 server.listen(PORT, HOST, () => {
   console.log(`[rope-duo] ws://${HOST}:${PORT}${WS_PATH}  (health: http://${HOST}:${PORT}/health)`);
 });
+
+// —— 动态语音 Token：GET /agora-token?channel=game&uid=1000 ——
+// 游戏页面可能跑在 localhost、局域网 IP 或桌面壳里，Origin 不固定，所以 CORS 全开。
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Max-Age': '86400'
+};
+
+function agoraJson(res, code, body) {
+  res.writeHead(code, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    ...CORS_HEADERS
+  });
+  res.end(JSON.stringify(body));
+}
+
+function handleAgoraToken(req, res) {
+  if (req.method === 'OPTIONS') {           // CORS 预检
+    res.writeHead(204, CORS_HEADERS);
+    res.end();
+    return;
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    agoraJson(res, 405, { ok: false, error: 'method_not_allowed' });
+    return;
+  }
+  const appId = String(process.env.AGORA_APP_ID || '').trim();
+  const appCert = String(process.env.AGORA_APP_CERT || '').trim();
+  if (!appId || !appCert) {
+    agoraJson(res, 500, { ok: false, error: 'agora_not_configured', message: '缺少环境变量 AGORA_APP_ID / AGORA_APP_CERT' });
+    return;
+  }
+  if (!RtcTokenBuilder || !RtcRole) {
+    agoraJson(res, 500, { ok: false, error: 'agora_dep_missing', message: '服务端未安装 agora-token 依赖' });
+    return;
+  }
+  let url;
+  try {
+    url = new URL(req.url, 'http://localhost');
+  } catch (_) {
+    agoraJson(res, 400, { ok: false, error: 'bad_request' });
+    return;
+  }
+  // channel 默认 game；声网频道名上限 64 字节
+  const channel = String(url.searchParams.get('channel') || 'game').trim().slice(0, 64) || 'game';
+  // uid：不传默认 0（声网约定 0 = 通配任意 uid）；传了必须是 32 位无符号整数
+  const rawUid = String(url.searchParams.get('uid') == null ? '' : url.searchParams.get('uid')).trim();
+  let uid = 0;
+  if (rawUid !== '') {
+    if (!/^\d{1,10}$/.test(rawUid) || Number(rawUid) > 4294967295) {
+      agoraJson(res, 400, { ok: false, error: 'invalid_uid', message: 'uid 需为 0~4294967295 的整数' });
+      return;
+    }
+    uid = Number(rawUid);
+  }
+  // Token 有效期（秒）：默认 24 小时（声网上限），可用 AGORA_TOKEN_TTL 覆盖
+  const ttl = Math.min(86400, Math.max(60, Math.floor(Number(process.env.AGORA_TOKEN_TTL) || 86400)));
+  try {
+    const token = RtcTokenBuilder.buildTokenWithUid(appId, appCert, channel, uid, RtcRole.PUBLISHER, ttl, ttl);
+    if (!token) throw new Error('empty_token');
+    agoraJson(res, 200, { appId, token, channel, uid, expiresIn: ttl });
+  } catch (e) {
+    console.error('[rope-duo] 生成 agora token 失败', e && (e.message || e));
+    agoraJson(res, 500, { ok: false, error: 'token_build_failed' });
+  }
+}
 
 // Railway 前面的反向代理对空闲连接更敏感：HTTP 层保活放宽，
 // WebSocket 靠上面的 30s ping 维持；两者一起保证长连接不被中间层掐掉。
