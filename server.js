@@ -10,12 +10,36 @@ const { WebSocketServer } = require('ws');
 const { RoomHub } = require('./src/rooms');
 
 // 声网 Token 生成器：密钥只放服务端环境变量，客户端每次进频道前现取。
-// 依赖缺失（比如没跑 npm install）时只影响 /agora-token，/ws 联机撮合照常工作。
+// 启动即校验依赖，加载失败必须在日志里大声报错（不能静默忽略）；
+// 失败时只影响 /agora-token（返回 500 JSON），/ws 联机撮合照常工作。
 let RtcTokenBuilder = null;
 let RtcRole = null;
+let agoraTokenLoadError = '';
 try {
-  ({ RtcTokenBuilder, RtcRole } = require('agora-token'));
-} catch (_) { /* 忽略 */ }
+  const agoraToken = require('agora-token');
+  RtcTokenBuilder = agoraToken && agoraToken.RtcTokenBuilder;
+  RtcRole = agoraToken && agoraToken.RtcRole;
+  if (!RtcTokenBuilder || typeof RtcTokenBuilder.buildTokenWithUid !== 'function') {
+    throw new Error('agora-token 导出缺少 RtcTokenBuilder.buildTokenWithUid');
+  }
+  if (!RtcRole || typeof RtcRole.PUBLISHER !== 'number') {
+    throw new Error('agora-token 导出缺少 RtcRole.PUBLISHER');
+  }
+} catch (e) {
+  RtcTokenBuilder = null;
+  RtcRole = null;
+  agoraTokenLoadError = String((e && e.message) || e);
+  console.error('[rope-duo] ERROR: agora-token 依赖加载失败，GET /agora-token 将返回 500 JSON。'
+    + '请确认已执行 npm install 且 package.json 含 agora-token。原因：' + agoraTokenLoadError);
+}
+
+function agoraTokenStatus() {
+  return {
+    dep: RtcTokenBuilder ? 'ok' : ('load_failed: ' + (agoraTokenLoadError || 'unknown')),
+    appId: process.env.AGORA_APP_ID ? 'set' : 'missing',
+    appCert: process.env.AGORA_APP_CERT ? 'set' : 'missing'
+  };
+}
 
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -27,16 +51,35 @@ const hub = new RoomHub();
 let nextId = 1;
 
 const server = http.createServer((req, res) => {
-  const pathname = String(req.url || '').split('?')[0];
+  // 用标准 URL 解析出纯 pathname：/agora-token?channel=game&uid=1 → /agora-token
+  let pathname = '';
+  try {
+    pathname = new URL(req.url, 'http://localhost').pathname;
+  } catch (_) {
+    pathname = String(req.url || '').split('?')[0];   // 极端畸形 URL 的兜底
+  }
+
+  // 动态语音 Token：最先判断；成功或失败都只返回 JSON，绝不落到默认文字
   if (pathname === '/agora-token') {
-    handleAgoraToken(req, res);
+    try {
+      handleAgoraToken(req, res);
+    } catch (e) {
+      console.error('[rope-duo] /agora-token 处理异常', e);
+      if (!res.headersSent) {
+        agoraJson(res, 500, { ok: false, error: 'token_build_failed', message: String((e && e.message) || e) });
+      } else {
+        try { res.end(); } catch (_) { /* 忽略 */ }
+      }
+    }
     return;
   }
-  if (req.url === '/health' || req.url === '/') {
+
+  if (pathname === '/health' || pathname === '/') {
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, service: 'rope-duo-server', ...hub.stats() }));
+    res.end(JSON.stringify({ ok: true, service: 'rope-duo-server', ...hub.stats(), agoraToken: agoraTokenStatus() }));
     return;
   }
+  // 只有其他路径才返回默认文字
   res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
   res.end('rope-duo websocket server');
 });
@@ -157,6 +200,8 @@ beat.unref();
 
 server.listen(PORT, HOST, () => {
   console.log(`[rope-duo] ws://${HOST}:${PORT}${WS_PATH}  (health: http://${HOST}:${PORT}/health)`);
+  console.log(`[rope-duo] build 20261229-2 | GET /agora-token 已注册 | agora-token=${RtcTokenBuilder ? 'OK' : 'LOAD_FAILED(' + agoraTokenLoadError + ')'}`
+    + ` | AGORA_APP_ID=${process.env.AGORA_APP_ID ? '已配置' : '缺失'} | AGORA_APP_CERT=${process.env.AGORA_APP_CERT ? '已配置' : '缺失'}`);
 });
 
 // —— 动态语音 Token：GET /agora-token?channel=game&uid=1000 ——
@@ -190,11 +235,13 @@ function handleAgoraToken(req, res) {
   const appId = String(process.env.AGORA_APP_ID || '').trim();
   const appCert = String(process.env.AGORA_APP_CERT || '').trim();
   if (!appId || !appCert) {
+    console.error('[rope-duo] /agora-token: 缺少环境变量 AGORA_APP_ID / AGORA_APP_CERT');
     agoraJson(res, 500, { ok: false, error: 'agora_not_configured', message: '缺少环境变量 AGORA_APP_ID / AGORA_APP_CERT' });
     return;
   }
   if (!RtcTokenBuilder || !RtcRole) {
-    agoraJson(res, 500, { ok: false, error: 'agora_dep_missing', message: '服务端未安装 agora-token 依赖' });
+    console.error('[rope-duo] /agora-token: agora-token 依赖不可用：' + (agoraTokenLoadError || 'unknown'));
+    agoraJson(res, 500, { ok: false, error: 'agora_dep_missing', message: '服务端 agora-token 依赖加载失败：' + (agoraTokenLoadError || '未知原因') });
     return;
   }
   let url;
