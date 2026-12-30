@@ -3,6 +3,7 @@
 //
 // 启动：PORT=8080 node server.js
 // 健康检查：GET /health
+// 游戏页面：GET /（静态目录，默认同目录 public/，见下方 STATIC_DIR）
 // 动态语音 Token：GET /agora-token?channel=game&uid=1000（读 AGORA_APP_ID / AGORA_APP_CERT）
 // 游戏连接：ws://host/ws
 //
@@ -12,6 +13,8 @@
 //  · 低频消息（chat / emoji / start / level / 事件）：发送者本机已立即显示，
 //    服务端按房间转发给其他玩家，绝不回显。
 //  · 同一玩家（cid）重连：旧连接立刻让出席位并被关闭，服务端保持单实例运行。
+const fs = require('fs');
+const path = require('path');
 const http = require('http');
 const { WebSocketServer } = require('ws');
 const { RoomHub } = require('./src/rooms');
@@ -48,10 +51,96 @@ function agoraTokenStatus() {
   };
 }
 
-const BUILD = '20261230-2';
+const BUILD = '20261230-3';
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '0.0.0.0';
 const WS_PATH = process.env.WS_PATH || '/ws';
+
+// 静态游戏页面（index.html / src / vendor）与联机服务共用同一个服务、同一个域名：
+// 查找顺序：环境变量 STATIC_DIR → 同目录 public（部署仓库里的副本）→ 上一层 rope-duo（本地工作区）
+const STATIC_DIR = (() => {
+  const candidates = [
+    process.env.STATIC_DIR,
+    path.join(__dirname, 'public'),
+    path.join(__dirname, '..', 'rope-duo')
+  ];
+  for (const dir of candidates) {
+    if (!dir) continue;
+    try {
+      if (fs.statSync(path.join(dir, 'index.html')).isFile()) return path.resolve(dir);
+    } catch (_) { /* 试下一个 */ }
+  }
+  return '';
+})();
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.wasm': 'application/wasm'
+};
+// 返回静态文件的绝对路径；解析后必须仍在 STATIC_DIR 内（防 ../ 目录穿越）
+function resolveStaticFile(pathname) {
+  if (!STATIC_DIR) return '';
+  let rel;
+  try {
+    rel = decodeURIComponent(pathname);
+  } catch (_) {
+    return '';
+  }
+  if (rel === '/' || rel === '') rel = '/index.html';
+  if (rel.indexOf('\0') >= 0) return '';
+  rel = rel.replace(/\\/g, '/');
+  const file = path.resolve(STATIC_DIR, '.' + rel);
+  const root = STATIC_DIR.endsWith(path.sep) ? STATIC_DIR : STATIC_DIR + path.sep;
+  if (file !== STATIC_DIR && !file.startsWith(root)) return '';
+  return file;
+}
+// 命中并已响应返回 true；未命中返回 false 交给后续 404
+function serveStatic(req, res, pathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+  const file = resolveStaticFile(pathname);
+  if (!file) return false;
+  let st;
+  try {
+    st = fs.statSync(file);
+  } catch (_) {
+    return false;
+  }
+  if (!st.isFile()) return false;
+  const ext = path.extname(file).toLowerCase();
+  res.writeHead(200, {
+    'content-type': MIME_TYPES[ext] || 'application/octet-stream',
+    'content-length': st.size,
+    'cache-control': 'no-cache',
+    'x-content-type-options': 'nosniff'
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return true;
+  }
+  const stream = fs.createReadStream(file);
+  stream.on('error', () => { try { res.destroy(); } catch (_) { /* 忽略 */ } });
+  stream.pipe(res);
+  return true;
+}
 // 心跳间隔：每轮发一次 WS 协议级 ping，上一轮之后完全没回应（没 pong 也没任何消息）
 // 才判定为真正断开的半开连接并回收（手机切后台、地铁断网最常见）。可用 HEARTBEAT_MS 覆盖（测试用）。
 const HEARTBEAT_MS = Math.max(200, Number(process.env.HEARTBEAT_MS) || 30000);
@@ -88,8 +177,8 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (pathname === '/health' || pathname === '/') {
-    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+  if (pathname === '/health') {
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     res.end(JSON.stringify({
       ok: true,
       service: 'rope-duo-server',
@@ -102,8 +191,21 @@ const server = http.createServer((req, res) => {
         noDelay: true,
         heartbeatMs: HEARTBEAT_MS
       },
-      agoraToken: agoraTokenStatus()
+      agoraToken: agoraTokenStatus(),
+      web: {
+        mounted: !!STATIC_DIR,
+        dir: STATIC_DIR ? path.basename(STATIC_DIR) : '',
+        index: STATIC_DIR ? 'ok' : 'missing'
+      }
     }));
+    return;
+  }
+  // 静态游戏页面：/ → index.html；/src/*、/vendor/* 原样返回
+  if (serveStatic(req, res, pathname)) return;
+  // 没挂上静态目录时，根路径保持旧行为（返回健康检查 JSON）
+  if (pathname === '/' && !STATIC_DIR) {
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: true, service: 'rope-duo-server', build: BUILD, ...hub.stats(), agoraToken: agoraTokenStatus() }));
     return;
   }
   // 只有其他路径才返回默认文字
@@ -298,6 +400,7 @@ server.listen(PORT, HOST, () => {
     + ` | AGORA_APP_ID=${process.env.AGORA_APP_ID ? '已配置' : '缺失'} | AGORA_APP_CERT=${process.env.AGORA_APP_CERT ? '已配置' : '缺失'}`);
   console.log(`[rope-duo] net: keepAliveTimeout=${server.keepAliveTimeout} headersTimeout=${server.headersTimeout}`
     + ` perMessageDeflate=off noDelay=on heartbeat=${HEARTBEAT_MS}ms single-instance`);
+  console.log(`[rope-duo] web: ${STATIC_DIR ? '静态页面已挂载 -> ' + STATIC_DIR : '未找到静态目录（/ 仅返回健康检查 JSON）'}`);
 });
 
 // —— 动态语音 Token：GET /agora-token?channel=game&uid=1000 ——
