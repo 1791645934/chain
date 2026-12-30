@@ -48,7 +48,7 @@ function agoraTokenStatus() {
   };
 }
 
-const BUILD = '20261230-1';
+const BUILD = '20261230-2';
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '0.0.0.0';
 const WS_PATH = process.env.WS_PATH || '/ws';
